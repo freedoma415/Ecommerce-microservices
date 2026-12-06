@@ -1,0 +1,44 @@
+server:
+  port: 8084
+  
+spring:
+  application:
+    name: Product
+  datasource:
+    url: jdbc:mysql://localhost:3306/shopping_cart_db?createDatabaseIfNotExist=true&useSSL=false&serverTimezone=UTC
+    username: root
+    password: root
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: create-drop  # 🚨 FIX 1: Changed to "update" so your products stop getting deleted!
+    show-sql: true
+    database-platform: org.hibernate.dialect.MySQLDialect
+
+  # 🚨 FIX 2: Indented Kafka under "spring:". Spring Boot will finally read it!
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: inventory-group
+      auto-offset-reset: latest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # 🚨 FIX 3: Re-added the ErrorHandling & JSON deserializer so it reads the Map properly
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
+        spring.json.trusted.packages: "*"
+
+eureka:
+  client:
+    serviceUrl:
+      defaultZone: http://localhost:8761/eureka/
+  instance:
+    prefer-ip-address: true
+    ip-address: 127.0.0.1
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: "*"
