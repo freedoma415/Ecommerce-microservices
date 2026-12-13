@@ -22,10 +22,6 @@ spring:
           uri: lb://INVENTORY-SERVICE  # Or http://localhost:8086
           predicates:
             - Path=/api/inventory/**
-        - id: cart-service
-          uri: lb://CART-SERVICE
-          predicates:
-            - Path=/api/cart/**
         - id: auth-service
           uri: lb://AUTH-SERVICE
           predicates:

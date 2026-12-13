@@ -15,7 +15,7 @@ spring:
   # 2. JPA / Hibernate Configuration
   jpa:
     hibernate:
-      ddl-auto: create-drop
+      ddl-auto: update
     show-sql: true
     properties:
       hibernate:

@@ -12,7 +12,7 @@ spring:
 
   jpa:
     hibernate:
-      ddl-auto: create-drop  # 🚨 FIX 1: Changed to "update" so your products stop getting deleted!
+      ddl-auto: update  # 🚨 FIX 1: Changed to "update" so your products stop getting deleted!
     show-sql: true
     database-platform: org.hibernate.dialect.MySQLDialect
 

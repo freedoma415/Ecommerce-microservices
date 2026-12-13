@@ -1,57 +1,100 @@
-package com.example.Product;
+package com.example.Product; // Adjust if your base package name is different
 
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import jakarta.annotation.PostConstruct;
-
 import java.util.List;
+import java.util.Optional;
 
 @RestController
 @RequestMapping("/api/products")
 public class ProductController {
 
     @Autowired
-    private ProductRepository productRepository;
+    private ProductRepository repository;
 
-    // React calls this when the page first loads
+    // Generate a consistent, deterministic productId from the product name
+    private String toConsistentProductId(String name) {
+        if (name == null || name.isBlank()) {
+            return "item-" + System.currentTimeMillis();
+        }
+        String slug = name.trim().toLowerCase().replaceAll("[^a-z0-9]+", "-").replaceAll("^-|-$", "");
+        return slug.isEmpty() ? "item-" + System.currentTimeMillis() : slug;
+    }
+
+    // Helper: matches either String productId (from UI/Inventory) or numeric Long
+    // database ID
+    private Optional<Product> findByProductIdOrId(String key) {
+        Optional<Product> byProductId = repository.findAll().stream()
+                .filter(p -> key.equals(p.getProductId()))
+                .findFirst();
+        if (byProductId.isPresent()) {
+            return byProductId;
+        }
+        try {
+            return repository.findById(Long.parseLong(key));
+        } catch (NumberFormatException e) {
+            return Optional.empty();
+        }
+    }
+
+    // GET ALL: Fetch all products for the UI list
     @GetMapping
     public List<Product> getAllProducts() {
-        return productRepository.findAll();
+        return repository.findAll();
     }
-@PostConstruct
-    public void seedProducts() {
-        // 🚨 REMOVE the 'if' statement and force a database wipe!
-        System.out.println("🧹 Clearing old products...");
-        productRepository.deleteAll();
 
-        System.out.println("🌱 Seeding Complete Product Catalog...");
-        
-        // Laptops & Phones
-        productRepository.save(new Product(null, "lap-mac-m4", "MacBook Pro M4", 1999.99, 100));
-        productRepository.save(new Product(null, "lap-dell-xps", "Dell XPS 15", 1599.99, 50));
-        productRepository.save(new Product(null, "lap-hp-spec", "HP Spectre x360", 1499.99, 45));
-        productRepository.save(new Product(null, "phone-s24", "Samsung Galaxy S24", 899.99, 200));
-        productRepository.save(new Product(null, "phone-ip16", "iPhone 16 Pro", 999.99, 150));
-        productRepository.save(new Product(null, "phone-pix9", "Google Pixel 9", 799.99, 6000));
+    // ADD (POST): Manually add a new item from the UI (enforces 1 consistent
+    // productId per product name)
+    @PostMapping
+    public ResponseEntity<Product> addProduct(@RequestBody Product product) {
+        if (product.getName() != null && !product.getName().isBlank()) {
+            Optional<Product> existingByName = repository.findAll().stream()
+                    .filter(p -> p.getName() != null
+                            && p.getName().trim().equalsIgnoreCase(product.getName().trim()))
+                    .findFirst();
+            if (existingByName.isPresent()) {
+                Product existing = existingByName.get();
+                existing.setPrice(product.getPrice());
+                return ResponseEntity.ok(repository.save(existing));
+            }
+        }
 
-        // Premium Audio
-        productRepository.save(new Product(null, "aud-sony-xm5", "Sony WH-1000XM5", 398.00, 25));
-        productRepository.save(new Product(null, "aud-ap-pro2", "AirPods Pro (2nd Gen)", 249.00, 50));
+        // Always assign a consistent productId based on the product name
+        product.setProductId(toConsistentProductId(product.getName()));
+        Product saved = repository.save(product);
+        return ResponseEntity.ok(saved);
+    }
 
-        // Developer Accessories
-        productRepository.save(new Product(null, "acc-key-k2", "Keychron K2 Keyboard", 99.00, 40));
-        productRepository.save(new Product(null, "acc-logi-mx", "Logitech MX Master 3S", 99.99, 60));
-        productRepository.save(new Product(null, "mon-sam-g9", "Samsung 49\" Odyssey", 1299.99, 5));
+    // UPDATE (PUT): Edit an existing product's name, category, or price
+    @PutMapping("/{productId}")
+    public ResponseEntity<Product> updateProduct(
+            @PathVariable String productId,
+            @RequestBody Product updatedData) {
 
-        // Books & Gear
-        productRepository.save(new Product(null, "book-clean-code", "Clean Code", 45.00, 100));
-        productRepository.save(new Product(null, "book-pragmatic", "The Pragmatic Programmer", 48.00, 85));
-        productRepository.save(new Product(null, "book-atomic", "Atomic Habits", 22.00, 200));
-        productRepository.save(new Product(null, "book-dune", "Dune", 18.00, 150));
-        productRepository.save(new Product(null, "book-project", "The Phoenix Project", 25.00, 90));
-        productRepository.save(new Product(null, "gear-peak-bp", "Peak Design Backpack", 279.00, 15));
-        
-        System.out.println("✅ Seeding complete! Added 17 products to the database.");
+        return findByProductIdOrId(productId)
+                .map(existing -> {
+                    if (updatedData.getName() != null) {
+                        existing.setName(updatedData.getName());
+                    }
+                    existing.setPrice(updatedData.getPrice());
+                    // Uncomment if your Product entity has a 'category' field:
+                    // if (updatedData.getCategory() != null)
+                    // existing.setCategory(updatedData.getCategory());
+                    return ResponseEntity.ok(repository.save(existing));
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    // DELETE ONE: Remove a single item from the catalog
+    @DeleteMapping("/{productId}")
+    public ResponseEntity<Void> deleteProduct(@PathVariable String productId) {
+        return findByProductIdOrId(productId)
+                .map(existing -> {
+                    repository.delete(existing);
+                    return ResponseEntity.noContent().<Void>build();
+                })
+                .orElse(ResponseEntity.notFound().build());
     }
 }

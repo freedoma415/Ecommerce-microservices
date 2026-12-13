@@ -1,6 +1,5 @@
 {
   "name": "UI",
-  "homepage": "https://github.com/freedoma415/Ecommerce-microservices",
   "version": "0.1.0",
   "private": true,
   "dependencies": {

@@ -1,421 +1,1191 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import './App.css';
 
-const imageMap = {
-  'lap-mac-m4': 'https://images.unsplash.com/photo-1517336714731-489689fd1ca8?w=300&q=80',
-  'lap-dell-xps': 'https://images.unsplash.com/photo-1593642632823-8f785ba67e45?w=300&q=80',
-  'lap-hp-spec': 'https://images.unsplash.com/photo-1588872657578-7efd1f1555ed?w=300&q=80',
-  'test-mac-01': 'https://images.unsplash.com/photo-1517336714731-489689fd1ca8?w=300&q=80',
-  'book-atomic': 'https://images.unsplash.com/photo-1589829085413-56de8ae18c73?w=300&q=80',
-  'book-dune': 'https://images.unsplash.com/photo-1541963463532-d68292c34b19?w=300&q=80',
-  'book-project': 'https://images.unsplash.com/photo-1614113489855-66422ad300a4?w=300&q=80',
-  'phone-ip16': 'https://images.unsplash.com/photo-1605236453806-6ff36851218e?w=300&q=80',
-  'phone-s24': 'https://images.unsplash.com/photo-1610945415295-d9bbf067e59c?w=300&q=80',
-  'phone-pix9': 'https://images.unsplash.com/photo-1598327105666-5b89351cb315?w=300&q=80'
-};
+const GATEWAY_URL = 'http://localhost:8082';
+const CATEGORY_STORAGE_KEY = 'sabina_item_categories';
+const SESSION_TOKEN_KEY = 'sabina_auth_token';
+const SESSION_USER_KEY = 'sabina_auth_user';
+const ADMIN_USERS = ['fridom', 'admin'];
+
+/**
+ * Generate one consistent productId for a given product name
+ * (e.g., "USB-C Charger" -> "usb-c-charger").
+ */
+function toConsistentProductId(name) {
+  const slug = (name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  return slug || `item-${Date.now()}`;
+}
+
+/**
+ * Normalize a product name for case-insensitive matching across DB tables.
+ */
+function normalizeName(name) {
+  return (name || '').trim().toLowerCase();
+}
+
+/**
+ * Check if the signed-in user is an admin (either by username or JWT role claim).
+ */
+function checkIsAdmin(jwt, user) {
+  const normalizedUser = normalizeName(user);
+  try {
+    const payload = JSON.parse(
+      atob(jwt.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))
+    );
+    const role = String(payload.role || payload.roles || '').toUpperCase();
+    if (role.includes('EMPLOYEE')) return false;
+    if (role.includes('ADMIN')) return true;
+  } catch {
+    // Fall back to username check if JWT has no role claim
+  }
+  return ADMIN_USERS.includes(normalizedUser);
+}
+
+/**
+ * Helper to persist item categories locally as a fallback
+ * in case Product.java does not yet have a `category` column.
+ */
+function loadSavedCategories() {
+  try {
+    return JSON.parse(localStorage.getItem(CATEGORY_STORAGE_KEY) || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function saveCategoryLocally(productId, category) {
+  try {
+    const current = loadSavedCategories();
+    current[productId] = category;
+    localStorage.setItem(CATEGORY_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // Ignore storage errors in restricted environments
+  }
+}
+
+function loadSessionToken() {
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_KEY) || null;
+  } catch {
+    return null;
+  }
+}
+
+function loadSessionUser() {
+  try {
+    return sessionStorage.getItem(SESSION_USER_KEY) || '';
+  } catch {
+    return '';
+  }
+}
 
 export default function App() {
-  // Auth State
-  const [token, setToken] = useState(null);
-  const [loginUser, setLoginUser] = useState('Fridom');
-  const [loginPass, setLoginPass] = useState('password123');
+  // Authentication state (persisted in sessionStorage so browser Refresh stays logged in & re-syncs DB)
+  const initialToken = loadSessionToken();
+  const initialUser = loadSessionUser();
 
-  // App State
+  const [token, setToken] = useState(initialToken);
+  const [username, setUsername] = useState(initialUser || 'Fridom');
+  const [password, setPassword] = useState('password123');
+  const [signedInUser, setSignedInUser] = useState(initialUser);
+  const [authError, setAuthError] = useState('');
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(
+    initialToken ? checkIsAdmin(initialToken, initialUser) : false
+  );
+  const [adminEditMode, setAdminEditMode] = useState(false);
+
+  // Catalog, Inventory (indexed by both productId and productName), and Sales state
   const [products, setProducts] = useState([]);
-  const [inventory, setInventory] = useState([]);
-  const [cartItems, setCartItems] = useState([]);
-  const [currentView, setCurrentView] = useState('login');
-  
-  // Checkout State
-  const [buyerName, setBuyerName] = useState('Fridom');
-  const [cardNumber, setCardNumber] = useState('');
-  
-  // UI State
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [notification, setNotification] = useState(null);
+  const [inventoryById, setInventoryById] = useState({});
+  const [inventoryByName, setInventoryByName] = useState({});
+  const [salesMap, setSalesMap] = useState({});
+  const [categoryMap, setCategoryMap] = useState(loadSavedCategories);
+  const [isLoading, setIsLoading] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState(null);
 
-  // Admin Restock State
-  const [restockId, setRestockId] = useState('');
-  const [restockQty, setRestockQty] = useState(5);
+  // Add Item form state
+  const [newName, setNewName] = useState('');
+  const [newCategory, setNewCategory] = useState('Electronics');
+  const [newPrice, setNewPrice] = useState('');
+  const [newQty, setNewQty] = useState('');
 
-  // 🚨 ALL traffic routes through API Gateway!
-  const INVENTORY_SERVICE_URL = 'http://localhost:8082';
-  const ORDER_SERVICE_URL = 'http://localhost:8082';
-  const AUTH_SERVICE_URL = 'http://localhost:8082';
+  // Inline Edit state (Admin only)
+  const [editingId, setEditingId] = useState(null);
+  const [editName, setEditName] = useState('');
+  const [editCategory, setEditCategory] = useState('Electronics');
+  const [editPrice, setEditPrice] = useState('');
 
-  const showMessage = (msg, type = 'info') => {
-    setNotification({ text: msg, type });
-    setTimeout(() => setNotification(null), 6000); 
-  };
+  // Inline Delete confirmation state (Admin only, no window.confirm)
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
 
-  const getStockForProduct = (productId) => {
-    const item = inventory.find(i => i.productId === productId);
-    return item ? item.stock : 0;
-  };
+  // Filtering & Notifications
+  const [filterCategory, setFilterCategory] = useState('All');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [lastAddedItem, setLastAddedItem] = useState(null);
+  const [toast, setToast] = useState(null);
 
-  const handleLogin = async (e) => {
-    e.preventDefault();
-    setIsProcessing(true);
-    setNotification(null);
+  const showToast = useCallback((message, isError = false) => {
+    setToast({ message, isError });
+    setTimeout(() => {
+      setToast((prev) => (prev && prev.message === message ? null : prev));
+    }, 3500);
+  }, []);
 
+  const authHeaders = useCallback(
+    () => ({
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    }),
+    [token]
+  );
+
+  const handleSignOut = useCallback(() => {
     try {
-      const response = await fetch(`${AUTH_SERVICE_URL}/auth/login?username=${loginUser}&password=${loginPass}`, { method: 'POST' });
-      if (!response.ok) throw new Error("Invalid username or password");
-      
-      const jwtToken = await response.text();
-      setToken(jwtToken); 
-      setCurrentView('shop'); 
-    } catch (error) {
-      showMessage(error.message, 'error');
+      sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      sessionStorage.removeItem(SESSION_USER_KEY);
+    } catch {
+      // Ignore storage errors
     }
-    setIsProcessing(false);
-  };
+    setToken(null);
+    setSignedInUser('');
+    setIsAdmin(false);
+    setAdminEditMode(false);
+    setEditingId(null);
+    setConfirmDeleteId(null);
+    setLastAddedItem(null);
+  }, []);
 
-  // 🚨 Wrapped in useCallback to prevent infinite rendering loops
-  const fetchInventory = useCallback(async () => {
-    if (!token) return; 
+  /**
+   * Fetch fresh products, inventory counts, and order history directly from the DB (no browser cache).
+   */
+  const loadShopData = useCallback(async () => {
+    if (!token) return;
+    setIsLoading(true);
     try {
-      const response = await fetch(`${INVENTORY_SERVICE_URL}/api/inventory/all`, {
-        headers: {
-          'Authorization': `Bearer ${token}` // ✅ Added Auth Header
-        }
-      });
-      if (response.ok) {
-        const data = await response.json();
-        setInventory(data);
-      } else {
-        showMessage(`Server Error: ${response.status}`, 'error');
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        'Cache-Control': 'no-cache',
+      };
+      const fetchOpts = { headers, cache: 'no-store' };
+
+      const [prodRes, invRes, ordRes] = await Promise.all([
+        fetch(`${GATEWAY_URL}/api/products`, fetchOpts),
+        fetch(`${GATEWAY_URL}/api/inventory/all`, fetchOpts),
+        fetch(`${GATEWAY_URL}/api/orders`, fetchOpts).catch(() => null),
+      ]);
+
+      // If token expired after a restart, prompt to sign in again
+      if (prodRes.status === 401 || invRes.status === 401) {
+        showToast('Session expired. Please sign in again.', true);
+        handleSignOut();
+        return;
       }
-    } catch (error) {
-      console.error("Error fetching inventory:", error);
-      showMessage(`Network Error: ${error.message}`, 'error'); 
-    }
-  }, [token]);
 
+      if (prodRes.ok) {
+        const prodList = await prodRes.json();
+        setProducts(Array.isArray(prodList) ? prodList : []);
+      } else {
+        showToast(`Could not load products (HTTP ${prodRes.status})`, true);
+      }
+
+      if (invRes.ok) {
+        const invList = await invRes.json();
+        const byId = {};
+        const byName = {};
+        if (Array.isArray(invList)) {
+          invList.forEach((item) => {
+            const record = {
+              productId: item.productId,
+              productName: item.productName || '',
+              stock: Number(item.stock ?? 0),
+              soldCount: Number(item.soldCount ?? 0),
+              restockedCount: Number(item.restockedCount ?? 0),
+            };
+            if (item.productId) {
+              byId[String(item.productId)] = record;
+              byId[String(item.productId).toLowerCase()] = record;
+            }
+            const nameKey = normalizeName(item.productName);
+            if (nameKey) {
+              byName[nameKey] = record;
+            }
+          });
+        }
+        setInventoryById(byId);
+        setInventoryByName(byName);
+      } else {
+        showToast(`Could not load inventory (HTTP ${invRes.status})`, true);
+      }
+
+      if (ordRes && ordRes.ok) {
+        const ordList = await ordRes.json();
+        const sMap = {};
+        if (Array.isArray(ordList)) {
+          ordList.forEach((order) => {
+            const pNameKey = normalizeName(order.productName);
+            if (!pNameKey) return;
+            const qty = Number(order.quantity || 1);
+            const total = Number(order.totalPrice || order.price || 0);
+            if (!sMap[pNameKey]) {
+              sMap[pNameKey] = { sold: 0, cash: 0 };
+            }
+            sMap[pNameKey].sold += qty;
+            sMap[pNameKey].cash += total;
+          });
+        }
+        setSalesMap(sMap);
+      }
+
+      setLastSyncedAt(new Date());
+    } catch {
+      showToast('Unable to reach API Gateway on http://localhost:8082', true);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [token, showToast, handleSignOut]);
+
+  // Auto-sync on login/refresh and whenever the browser tab regains focus
   useEffect(() => {
     if (!token) return;
+    loadShopData();
 
-    // Fetch Products
-    fetch(`${ORDER_SERVICE_URL}/api/products`, {
-      headers: { 'Authorization': `Bearer ${token}` }
-    })
-      .then(res => res.ok ? res.json() : Promise.reject(`Gateway status: ${res.status}`))
-      .then(data => setProducts(data))
-      .catch(err => showMessage(err.toString(), 'error'));
+    const handleFocus = () => loadShopData();
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [token, loadShopData]);
 
-    // Fetch Inventory
-    fetchInventory();
-  }, [token, fetchInventory]); // ✅ Added fetchInventory to the array safely!
+  /**
+   * Look up a product's exact DB inventory record by productId, numeric id, slug, or productName.
+   */
+  const getInventoryRecord = useCallback(
+    (product) => {
+      if (!product) {
+        return { stock: 0, soldCount: 0, restockedCount: 0 };
+      }
+      const candidates = [
+        product.productId ? String(product.productId) : null,
+        product.productId ? String(product.productId).toLowerCase() : null,
+        product.id != null ? String(product.id) : null,
+        product.name ? toConsistentProductId(product.name) : null,
+      ].filter(Boolean);
 
-  const handleAddToCart = (product) => {
-    const currentStock = getStockForProduct(product.productId);
-    
-    setCartItems(prevCart => {
-      const existingItem = prevCart.find(item => item.productId === product.productId);
-      const quantityInCart = existingItem ? existingItem.quantity : 0;
-
-      if (quantityInCart >= currentStock) {
-        showMessage(`Cannot add more ${product.name}. Only ${currentStock} in stock!`, 'error');
-        return prevCart;
+      for (const key of candidates) {
+        if (inventoryById[key]) {
+          return inventoryById[key];
+        }
       }
 
-      if (existingItem) {
-        return prevCart.map(item => item.productId === product.productId ? { ...item, quantity: item.quantity + 1 } : item);
+      const nameKey = normalizeName(product.name);
+      if (nameKey && inventoryByName[nameKey]) {
+        return inventoryByName[nameKey];
       }
-      return [...prevCart, { ...product, quantity: 1 }];
-    });
-  };
 
-  const handleRemoveFromCart = (productId) => setCartItems(prevCart => prevCart.filter(item => item.productId !== productId));
+      return { stock: 0, soldCount: 0, restockedCount: 0 };
+    },
+    [inventoryById, inventoryByName]
+  );
 
-  const handleRestock = async () => {
-    if (!restockId) return showMessage("Please enter a Product ID to restock.", "error");
-
+  /**
+   * Sign in via API Gateway -> Auth Service.
+   */
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setIsLoggingIn(true);
     try {
-      const res = await fetch(`${INVENTORY_SERVICE_URL}/api/inventory/add`, {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}` // ✅ Added Auth Header
-        },
-        body: JSON.stringify({ productId: restockId, quantity: parseInt(restockQty) })
-      });
+      const trimmedUser = username.trim();
+      const url = `${GATEWAY_URL}/auth/login?username=${encodeURIComponent(
+        trimmedUser
+      )}&password=${encodeURIComponent(password)}`;
+      const res = await fetch(url, { method: 'POST', cache: 'no-store' });
 
-      if (res.ok) {
-        showMessage(`✅ Successfully added ${restockQty} to ${restockId}!`, 'success');
-        fetchInventory(); 
-      } else {
-        showMessage(`Failed to add stock. Server returned: ${res.status}`, 'error');
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        setAuthError(
+          `Login failed (HTTP ${res.status})${errText ? `: ${errText}` : ''}`
+        );
+        return;
       }
-    } catch (e) {
-      showMessage(`Fetch failed: ${e.message}`, 'error'); 
-    }
-  };
 
-  const submitOrder = async (e) => {
-    e.preventDefault(); 
-    if (cartItems.length === 0) return showMessage("Cart is empty!", "error");
-    if (!buyerName || !cardNumber) return showMessage("Please fill out all payment details!", "error");
-
-    setIsProcessing(true);
-    let allSuccessful = true;
-
-    for (const item of cartItems) {
-      const orderId = "ORD-" + Date.now() + "-" + item.productId;
+      const jwt = (await res.text()).trim();
+      if (!jwt) {
+        setAuthError('Auth service returned an empty token.');
+        return;
+      }
 
       try {
-        // --- STEP 1 - Deduct from Inventory Service ---
-        const invResponse = await fetch(`${INVENTORY_SERVICE_URL}/api/inventory/deduct`, {
-          method: 'POST',
-          headers: { 
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}` // ✅ Added Auth Header
-          },
-          body: JSON.stringify({ productId: item.productId, quantity: item.quantity })
-        });
-        
-        const isDeducted = await invResponse.json();
-        if (!isDeducted) {
-          showMessage(`🚫 OUT OF STOCK: Not enough inventory for ${item.name}!`, 'error');
-          allSuccessful = false;
-          continue; 
-        }
-
-        // --- STEP 2 - Send Order to Order Service ---
-        const orderResponse = await fetch(`${ORDER_SERVICE_URL}/api/orders`, {
-          method: 'POST',
-          headers: { 
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}` 
-          },
-          body: JSON.stringify({
-            orderId: orderId,
-            productId: item.productId,
-            quantity: item.quantity,
-            buyerName: buyerName,
-            cardNumber: cardNumber
-          })
-        });
-
-        const initialStatus = await orderResponse.text();
-
-        if (initialStatus === 'INVENTORY_ERROR') {
-          showMessage(`⚠️ ERROR: Order service rejected ${item.name}.`, 'error');
-          allSuccessful = false;
-          continue; 
-        }
-
-        // --- STEP 3 - Poll for Payment Status ---
-        const finalStatus = await new Promise((resolve, reject) => {
-          const pollStatus = setInterval(async () => {
-            try {
-              const response = await fetch(`${ORDER_SERVICE_URL}/api/orders/status/${orderId}`, {
-                headers: { 'Authorization': `Bearer ${token}` } 
-              });
-              const status = await response.text();
-
-              if (status === 'SUCCESS' || status === 'FAILED') {
-                clearInterval(pollStatus); 
-                resolve(status);
-              }
-            } catch (err) {
-              clearInterval(pollStatus);
-              reject(err);
-            }
-          }, 1000); 
-        });
-
-        if (finalStatus === 'FAILED') {
-          showMessage(`❌ FAILED: Card declined for ${item.name}. Order canceled.`, 'error');
-          allSuccessful = false;
-          
-          // --- ROLLBACK - Add the stock back if payment failed! ---
-          await fetch(`${INVENTORY_SERVICE_URL}/api/inventory/add`, {
-            method: 'POST',
-            headers: { 
-              'Content-Type': 'application/json',
-              'Authorization': `Bearer ${token}` // ✅ Added Auth Header
-            },
-            body: JSON.stringify({ productId: item.productId, quantity: item.quantity })
-          });
-        } else {
-          showMessage(`✅ SUCCESS: Payment cleared for ${item.name}!`, 'success');
-        }
-
-      } catch (error) {
-        console.error("Checkout failed:", error);
-        showMessage(`Network error processing ${item.name}.`, 'error');
-        allSuccessful = false;
+        sessionStorage.setItem(SESSION_TOKEN_KEY, jwt);
+        sessionStorage.setItem(SESSION_USER_KEY, trimmedUser);
+      } catch {
+        // Ignore storage errors
       }
-    }
 
-    fetchInventory();
-    setIsProcessing(false);
-    
-    if (allSuccessful) {
-      setCartItems([]);
-      setCardNumber('');
-      setCurrentView('shop');
+      setSignedInUser(trimmedUser);
+      setIsAdmin(checkIsAdmin(jwt, trimmedUser));
+      setAdminEditMode(false);
+      setToken(jwt);
+    } catch (err) {
+      setAuthError(
+        `Cannot connect to API Gateway (${GATEWAY_URL}). Make sure ApiGateway and AuthService are running. (${err.message})`
+      );
+    } finally {
+      setIsLoggingIn(false);
     }
   };
 
-  const cartTotal = cartItems.reduce((total, item) => total + (item.price * item.quantity), 0);
+  /**
+   * Add a new product manually and initialize its stock in InventoryService (Admin only),
+   * then re-sync directly from the DB.
+   */
+  const handleAddItem = async (e) => {
+    e.preventDefault();
+    if (!isAdmin) {
+      showToast('Only Admin can add new items.', true);
+      return;
+    }
+    const trimmedName = newName.trim();
+    const parsedPrice = parseFloat(newPrice);
+    const parsedQty = parseInt(newQty, 10);
 
-  if (currentView === 'login') {
+    if (!trimmedName || Number.isNaN(parsedPrice) || Number.isNaN(parsedQty)) {
+      showToast('Please enter a valid name, price, and quantity.', true);
+      return;
+    }
+
+    // If an item with the same name already exists, update its existing stock instead of creating a duplicate row
+    const existingProduct = products.find(
+      (p) => normalizeName(p.name) === normalizeName(trimmedName)
+    );
+    if (existingProduct) {
+      const invRec = getInventoryRecord(existingProduct);
+      const existingId =
+        invRec.productId ||
+        existingProduct.productId ||
+        String(existingProduct.id);
+      try {
+        const invRes = await fetch(`${GATEWAY_URL}/api/inventory/add`, {
+          method: 'POST',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            productId: existingId,
+            productName: existingProduct.name,
+            quantity: parsedQty,
+          }),
+        });
+        if (!invRes.ok) {
+          showToast(`Failed to update stock (HTTP ${invRes.status})`, true);
+          return;
+        }
+        setNewName('');
+        setNewPrice('');
+        setNewQty('');
+        showToast(
+          `Updated existing stock for "${existingProduct.name}" (+${parsedQty})`
+        );
+        await loadShopData();
+      } catch {
+        showToast('Error updating existing stock.', true);
+      }
+      return;
+    }
+
+    const generatedId = toConsistentProductId(trimmedName);
+
+    try {
+      const prodRes = await fetch(`${GATEWAY_URL}/api/products`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          productId: generatedId,
+          name: trimmedName,
+          category: newCategory,
+          price: parsedPrice,
+        }),
+      });
+
+      if (!prodRes.ok) {
+        showToast(`Failed to add item (HTTP ${prodRes.status})`, true);
+        return;
+      }
+
+      const created = await prodRes.json();
+      const finalId = created.productId || String(created.id || generatedId);
+
+      saveCategoryLocally(finalId, newCategory);
+      setCategoryMap((prev) => ({ ...prev, [finalId]: newCategory }));
+
+      // Always register the item in InventoryService (even if starting qty is 0) so DB tables stay aligned
+      await fetch(`${GATEWAY_URL}/api/inventory/add`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          productId: finalId,
+          productName: trimmedName,
+          quantity: Math.max(0, parsedQty),
+        }),
+      });
+
+      setLastAddedItem({
+        productId: finalId,
+        name: trimmedName,
+        category: newCategory,
+      });
+      setNewName('');
+      setNewPrice('');
+      setNewQty('');
+      showToast(`Added "${trimmedName}" (${parsedQty} in stock)`);
+      await loadShopData();
+    } catch {
+      showToast('Error adding item. Check Product & Inventory services.', true);
+    }
+  };
+
+  /**
+   * Begin inline editing for a product row (Admin only).
+   */
+  const startEditing = (product) => {
+    if (!isAdmin) return;
+    const pid = product.productId || String(product.id);
+    setEditingId(pid);
+    setEditName(product.name || '');
+    setEditCategory(product.category || categoryMap[pid] || 'Electronics');
+    setEditPrice(String(product.price ?? 0));
+    setConfirmDeleteId(null);
+  };
+
+  const cancelEditing = () => {
+    setEditingId(null);
+    setEditName('');
+    setEditPrice('');
+  };
+
+  /**
+   * Save inline edits via PUT /api/products/{productId} (Admin only) and re-sync from DB.
+   */
+  const handleSaveEdit = async (product) => {
+    if (!isAdmin) {
+      showToast('Only Admin can edit items.', true);
+      return;
+    }
+    const pid = product.productId || String(product.id);
+    const invRec = getInventoryRecord(product);
+    const parsedPrice = parseFloat(editPrice);
+    if (!editName.trim() || Number.isNaN(parsedPrice)) {
+      showToast('Enter a valid name and price.', true);
+      return;
+    }
+
+    try {
+      const res = await fetch(
+        `${GATEWAY_URL}/api/products/${encodeURIComponent(pid)}`,
+        {
+          method: 'PUT',
+          headers: authHeaders(),
+          body: JSON.stringify({
+            productId: pid,
+            name: editName.trim(),
+            category: editCategory,
+            price: parsedPrice,
+          }),
+        }
+      );
+
+      if (!res.ok) {
+        showToast(`Failed to update item (HTTP ${res.status})`, true);
+        return;
+      }
+
+      saveCategoryLocally(pid, editCategory);
+      setCategoryMap((prev) => ({ ...prev, [pid]: editCategory }));
+
+      // Keep productName synced in InventoryService
+      await fetch(`${GATEWAY_URL}/api/inventory/add`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          productId: invRec.productId || pid,
+          productName: editName.trim(),
+          quantity: 0,
+        }),
+      }).catch(() => {});
+
+      setEditingId(null);
+      showToast(`Updated "${editName.trim()}"`);
+      await loadShopData();
+    } catch {
+      showToast('Error updating item.', true);
+    }
+  };
+
+  /**
+   * Record an in-person cash sale: deduct from InventoryService, log in OrderService,
+   * then re-sync directly from MySQL so UI matches the DB exactly.
+   */
+  const handleCashSale = async (product, qty = 1) => {
+    const invRec = getInventoryRecord(product);
+    const pid = invRec.productId || product.productId || String(product.id);
+    const currentStock = invRec.stock;
+
+    if (currentStock < qty) {
+      showToast(`Out of stock for "${product.name}"`, true);
+      return;
+    }
+
+    try {
+      const deductRes = await fetch(`${GATEWAY_URL}/api/inventory/deduct`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          productId: pid,
+          productName: product.name,
+          quantity: qty,
+        }),
+      });
+
+      if (!deductRes.ok) {
+        showToast(`Inventory error (HTTP ${deductRes.status})`, true);
+        return;
+      }
+
+      const deducted = await deductRes.json();
+      if (!deducted) {
+        showToast('Not enough stock available in DB.', true);
+        await loadShopData();
+        return;
+      }
+
+      const saleAmount = Number(product.price || 0) * qty;
+      const updatedStock = Math.max(0, currentStock - qty);
+
+      // Record cash order in OrderService and wait so DB is updated before re-sync
+      await fetch(`${GATEWAY_URL}/api/orders`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          productName: product.name,
+          quantity: qty,
+          totalStock: updatedStock,
+          totalPrice: saleAmount,
+          paymentMethod: 'CASH',
+        }),
+      }).catch(() => {});
+
+      await loadShopData();
+      showToast(
+        `Sold -${qty} ${product.name} ($${saleAmount.toFixed(
+          2
+        )}) — Synced with DB`
+      );
+    } catch {
+      showToast('Failed to record cash sale.', true);
+    }
+  };
+
+  /**
+   * Add stock to an existing item via InventoryService, then re-sync directly from MySQL.
+   */
+  const handleRestock = async (product, qty = 1) => {
+    const invRec = getInventoryRecord(product);
+    const pid = invRec.productId || product.productId || String(product.id);
+    try {
+      const res = await fetch(`${GATEWAY_URL}/api/inventory/add`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          productId: pid,
+          productName: product.name,
+          quantity: qty,
+        }),
+      });
+
+      if (!res.ok) {
+        showToast(`Restock failed (HTTP ${res.status})`, true);
+        return;
+      }
+
+      await loadShopData();
+      showToast(`Restocked +${qty} ${product.name} — Synced with DB`);
+    } catch {
+      showToast('Failed to restock item.', true);
+    }
+  };
+
+  /**
+   * Delete a single product via DELETE /api/products/{productId} (Admin only),
+   * then re-sync directly from MySQL.
+   */
+  const handleDeleteProduct = async (product) => {
+    if (!isAdmin) {
+      showToast('Only Admin can remove items.', true);
+      return;
+    }
+    const pid = product.productId || String(product.id);
+    try {
+      const res = await fetch(
+        `${GATEWAY_URL}/api/products/${encodeURIComponent(pid)}`,
+        {
+          method: 'DELETE',
+          headers: authHeaders(),
+        }
+      );
+
+      if (!res.ok) {
+        showToast(`Delete failed (HTTP ${res.status})`, true);
+        return;
+      }
+
+      if (lastAddedItem && lastAddedItem.productId === pid) {
+        setLastAddedItem(null);
+      }
+      setConfirmDeleteId(null);
+      await loadShopData();
+      showToast(`Removed "${product.name}"`);
+    } catch {
+      showToast('Error deleting item.', true);
+    }
+  };
+
+  // Derived category & stock totals (strictly from live DB state)
+  const getCategory = (product) => {
+    const pid = product.productId || String(product.id);
+    return product.category || categoryMap[pid] || 'Electronics';
+  };
+
+  const getStock = (product) => getInventoryRecord(product).stock;
+
+  const electronicsProducts = products.filter(
+    (p) => getCategory(p) === 'Electronics'
+  );
+  const cosmeticsProducts = products.filter(
+    (p) => getCategory(p) === 'Cosmetics'
+  );
+
+  const allInStock = products.reduce((sum, p) => sum + getStock(p), 0);
+  const electronicsInStock = electronicsProducts.reduce(
+    (sum, p) => sum + getStock(p),
+    0
+  );
+  const cosmeticsInStock = cosmeticsProducts.reduce(
+    (sum, p) => sum + getStock(p),
+    0
+  );
+
+  const filteredProducts = products.filter((p) => {
+    const cat = getCategory(p);
+    const matchesCat = filterCategory === 'All' || cat === filterCategory;
+    const matchesSearch = (p.name || '')
+      .toLowerCase()
+      .includes(searchTerm.toLowerCase());
+    return matchesCat && matchesSearch;
+  });
+
+  // Totals scoped to the currently active filter / search
+  const activeInStock = filteredProducts.reduce(
+    (sum, p) => sum + getStock(p),
+    0
+  );
+
+  const activeSold = filteredProducts.reduce((sum, p) => {
+    const pNameKey = normalizeName(p.name);
+    const invStats = getInventoryRecord(p);
+    const ordSold = salesMap[pNameKey]?.sold || 0;
+    return sum + Math.max(invStats.soldCount, ordSold);
+  }, 0);
+
+  const activeCash = filteredProducts.reduce((sum, p) => {
+    const pNameKey = normalizeName(p.name);
+    return sum + (salesMap[pNameKey]?.cash || 0);
+  }, 0);
+
+  const scopeLabel = searchTerm.trim()
+    ? `Filtered: "${searchTerm.trim()}"`
+    : filterCategory;
+
+  const lastAddedStock = lastAddedItem
+    ? getInventoryRecord(lastAddedItem).stock
+    : null;
+
+  // =========================================================================
+  // LOGIN VIEW
+  // =========================================================================
+  if (!token) {
     return (
-      <div style={{ padding: '40px', fontFamily: 'system-ui, sans-serif', maxWidth: '400px', margin: '100px auto', border: '1px solid #e5e7eb', borderRadius: '12px', boxShadow: '0 10px 15px -3px rgba(0,0,0,0.1)' }}>
-        <h1 style={{ textAlign: 'center', marginBottom: '20px', color: '#111827' }}>Secure Login</h1>
-        
-        {notification && (
-          <div style={{ padding: '10px', marginBottom: '15px', borderRadius: '6px', backgroundColor: notification.type === 'error' ? '#fee2e2' : '#d1fae5', color: notification.type === 'error' ? '#991b1b' : '#065f46', textAlign: 'center' }}>
-            {notification.text}
-          </div>
-        )}
+      <div className="login-page">
+        <form className="login-card" onSubmit={handleLogin}>
+          <h1 className="login-title">Sabina Shop Inventory</h1>
+          <p className="login-subtitle">
+            Offline Electronics &amp; Cosmetics — Cash Counter
+          </p>
 
-        <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-          <div>
-            <label style={{ fontWeight: 'bold', color: '#374151' }}>Username</label>
-            <input type="text" value={loginUser} onChange={(e) => setLoginUser(e.target.value)} required style={{ width: '100%', padding: '10px', marginTop: '5px', borderRadius: '6px', border: '1px solid #d1d5db' }} />
+          <div className="filter-group">
+            <button
+              type="button"
+              className={`btn-filter ${
+                ADMIN_USERS.includes(normalizeName(username)) ? 'active' : ''
+              }`}
+              onClick={() => {
+                setUsername('Fridom');
+                setPassword('password123');
+                setAuthError('');
+              }}
+            >
+              Admin
+            </button>
+            <button
+              type="button"
+              className={`btn-filter ${
+                !ADMIN_USERS.includes(normalizeName(username)) ? 'active' : ''
+              }`}
+              onClick={() => {
+                setUsername('employee');
+                setPassword('emp123');
+                setAuthError('');
+              }}
+            >
+              Employee
+            </button>
           </div>
-          <div>
-            <label style={{ fontWeight: 'bold', color: '#374151' }}>Password</label>
-            <input type="password" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} required style={{ width: '100%', padding: '10px', marginTop: '5px', borderRadius: '6px', border: '1px solid #d1d5db' }} />
-          </div>
-          <button type="submit" disabled={isProcessing} style={{ padding: '12px', backgroundColor: '#2563eb', color: 'white', fontWeight: 'bold', border: 'none', borderRadius: '6px', cursor: 'pointer', transition: 'background 0.2s' }}>
-            {isProcessing ? 'Authenticating...' : 'Log In'}
+
+          {authError && <div className="error-banner">{authError}</div>}
+
+          <label className="field-label" htmlFor="username">
+            Username
+          </label>
+          <input
+            id="username"
+            className="input"
+            type="text"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            required
+          />
+
+          <label className="field-label" htmlFor="password">
+            Password
+          </label>
+          <input
+            id="password"
+            className="input"
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
+          />
+
+          <button
+            type="submit"
+            className="btn btn-primary btn-full"
+            disabled={isLoggingIn}
+          >
+            {isLoggingIn ? 'Signing In...' : 'Sign In'}
           </button>
         </form>
       </div>
     );
   }
 
-  if (currentView === 'shop') {
-    return (
-      <div style={{ padding: '20px', fontFamily: 'system-ui, sans-serif', maxWidth: '1200px', margin: '0 auto' }}>
-        
-        {notification && (
-          <div style={{ position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)', zIndex: 1000, padding: '15px 25px', borderRadius: '8px', boxShadow: '0 4px 6px rgba(0,0,0,0.1)', backgroundColor: notification.type === 'error' ? '#ef4444' : '#10b981', color: 'white', fontWeight: 'bold' }}>
-            {notification.text}
+  // =========================================================================
+  // MAIN INVENTORY LIST VIEW
+  // =========================================================================
+  return (
+    <div className="shop-page">
+      <div className="shop-container">
+        {/* Header */}
+        <header className="shop-header">
+          <div>
+            <h1 className="shop-title">Sabina Shop Inventory</h1>
+            <p className="shop-subtitle">
+              Signed in as <strong>{signedInUser}</strong>{' '}
+              <span
+                className={`badge ${
+                  isAdmin ? 'badge-electronics' : 'badge-cosmetics'
+                }`}
+              >
+                {isAdmin ? 'Admin' : 'Employee (Sell / Restock Only)'}
+              </span>
+              {lastSyncedAt && (
+                <span> · DB Synced: {lastSyncedAt.toLocaleTimeString()}</span>
+              )}
+            </p>
           </div>
-        )}
 
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-          <h1 style={{ color: '#111827' }}>Tech & Books Store</h1>
-          <button onClick={() => { setToken(null); setCurrentView('login'); }} style={{ padding: '8px 16px', backgroundColor: '#f3f4f6', color: '#374151', border: '1px solid #d1d5db', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' }}>Logout</button>
-        </div>
-
-        <div style={{ backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', padding: '15px', borderRadius: '8px', marginBottom: '30px', display: 'flex', gap: '15px', alignItems: 'center' }}>
-          <strong style={{ color: '#475569' }}>🛠️ Admin Restock:</strong>
-          <input type="text" placeholder="Product ID" value={restockId} onChange={(e) => setRestockId(e.target.value)} style={{ padding: '8px', borderRadius: '4px', border: '1px solid #cbd5e1' }} />
-          <input type="number" min="1" value={restockQty} onChange={(e) => setRestockQty(e.target.value)} style={{ padding: '8px', width: '80px', borderRadius: '4px', border: '1px solid #cbd5e1' }} />
-          <button onClick={handleRestock} style={{ padding: '8px 16px', backgroundColor: '#3b82f6', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontWeight: 'bold' }}>Add Stock</button>
-        </div>
-        
-        <div style={{ display: 'flex', gap: '30px' }}>
-          <div style={{ flex: 2 }}>
-            {products.length === 0 ? (
-              <p style={{ color: '#6b7280' }}>Loading products...</p>
-            ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '24px' }}>
-                {products.map(product => {
-                  const currentStock = getStockForProduct(product.productId);
-                  const isOutOfStock = currentStock === 0;
-
-                  return (
-                    <div key={product.productId} style={{ border: '1px solid #e5e7eb', borderRadius: '12px', overflow: 'hidden', backgroundColor: 'white', display: 'flex', flexDirection: 'column' }}>
-                      <img src={imageMap[product.productId] || 'https://placehold.co/300x200?text=No+Image'} alt={product.name} style={{ width: '100%', height: '200px', objectFit: 'cover' }} />
-                      <div style={{ padding: '20px', flexGrow: 1, display: 'flex', flexDirection: 'column' }}>
-                        <h3 style={{ margin: '0 0 10px 0', color: '#1f2937' }}>{product.name}</h3>
-                        <p style={{ margin: '0 0 5px 0', color: '#4b5563', fontSize: '1.1rem' }}>${product.price.toFixed(2)}</p>
-                        
-                        <p style={{ margin: '0 0 15px 0', fontWeight: 'bold', color: isOutOfStock ? '#ef4444' : '#10b981' }}>
-                          {isOutOfStock ? 'Sold Out' : `${currentStock} in stock`}
-                        </p>
-
-                        <button 
-                          onClick={() => handleAddToCart(product)} 
-                          disabled={isOutOfStock}
-                          style={{ 
-                            marginTop: 'auto', 
-                            width: '100%', 
-                            padding: '12px', 
-                            backgroundColor: isOutOfStock ? '#d1d5db' : '#22c55e',
-                            color: 'white',
-                            border: 'none',
-                            borderRadius: '8px',
-                            cursor: isOutOfStock ? 'not-allowed' : 'pointer',
-                            fontWeight: 'bold',
-                            transition: 'background 0.2s'
-                          }}>
-                          {isOutOfStock ? 'Out of Stock' : 'Add to Cart'}
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })}
+          <div className="header-actions">
+            {toast && (
+              <div
+                className={`toast ${
+                  toast.isError ? 'toast-error' : 'toast-success'
+                }`}
+              >
+                {toast.message}
               </div>
             )}
+            {isAdmin && (
+              <button
+                type="button"
+                className={`btn ${
+                  adminEditMode ? 'btn-danger-outline' : 'btn-secondary'
+                }`}
+                onClick={() => {
+                  setAdminEditMode((prev) => !prev);
+                  setEditingId(null);
+                  setConfirmDeleteId(null);
+                }}
+              >
+                {adminEditMode ? 'Lock Admin Edit' : 'Admin: Edit / Remove'}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={loadShopData}
+              disabled={isLoading}
+            >
+              {isLoading ? 'Syncing...' : 'Refresh DB'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={handleSignOut}
+            >
+              Sign Out
+            </button>
           </div>
+        </header>
 
-          <div style={{ flex: 1, minWidth: '300px' }}>
-            <div style={{ backgroundColor: '#f9fafb', padding: '24px', borderRadius: '12px', border: '1px solid #e5e7eb', position: 'sticky', top: '20px' }}>
-              <h2 style={{ marginTop: 0, color: '#111827' }}>Your Cart</h2>
-              {cartItems.length === 0 ? <p style={{ color: '#6b7280' }}>Cart is empty</p> : (
-                <div>
-                  {cartItems.map(item => (
-                    <div key={item.productId} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '15px', borderBottom: '1px solid #e5e7eb', paddingBottom: '10px' }}>
-                      <div>
-                        <strong style={{ color: '#374151' }}>{item.name}</strong> <br/>
-                        <small style={{ color: '#6b7280' }}>Qty: {item.quantity}</small>
-                      </div>
-                      <div style={{ textAlign: 'right' }}>
-                        <span style={{ fontWeight: 'bold', color: '#111827' }}>${(item.price * item.quantity).toFixed(2)}</span><br/>
-                        <button onClick={() => handleRemoveFromCart(item.productId)} style={{ background: 'none', border: 'none', color: '#ef4444', fontSize: '0.875rem', cursor: 'pointer', padding: 0, marginTop: '4px' }}>Remove</button>
-                      </div>
-                    </div>
-                  ))}
-                  <h3 style={{ borderTop: '2px solid #e5e7eb', paddingTop: '15px', color: '#111827', display: 'flex', justifyContent: 'space-between' }}>
-                    <span>Total:</span> <span>${cartTotal.toFixed(2)}</span>
-                  </h3>
-                  <button onClick={() => setCurrentView('checkout')} style={{ width: '100%', padding: '16px', backgroundColor: '#2563eb', color: 'white', border: 'none', borderRadius: '8px', cursor: 'pointer', fontSize: '1.1rem', fontWeight: 'bold', marginTop: '10px' }}>Proceed to Checkout</button>
-                </div>
-              )}
+        {/* Summary Cards (Scoped to Active Category / Search) */}
+        <section className="summary-grid">
+          <div className="summary-card">
+            <span className="summary-label">Items ({scopeLabel})</span>
+            <strong className="summary-value">{filteredProducts.length}</strong>
+          </div>
+          <div className="summary-card">
+            <span className="summary-label">In Stock ({scopeLabel})</span>
+            <strong className="summary-value">{activeInStock}</strong>
+            <span className="shop-subtitle">
+              All: {allInStock} · Elec: {electronicsInStock} · Cosm:{' '}
+              {cosmeticsInStock}
+            </span>
+          </div>
+          <div className="summary-card">
+            <span className="summary-label">Units Sold ({scopeLabel})</span>
+            <strong className="summary-value">{activeSold}</strong>
+          </div>
+          <div className="summary-card">
+            <span className="summary-label">Cash Sales ({scopeLabel})</span>
+            <strong className="summary-value summary-cash">
+              ${activeCash.toFixed(2)}
+            </strong>
+          </div>
+          {lastAddedItem && (
+            <div className="summary-card">
+              <span className="summary-label">
+                Last Added ({lastAddedItem.category})
+              </span>
+              <strong className="summary-value">{lastAddedStock}</strong>
+              <span className="shop-subtitle">{lastAddedItem.name}</span>
             </div>
+          )}
+        </section>
+
+        {/* Add New Item Form (Admin Only) */}
+        {isAdmin && (
+          <form className="add-form" onSubmit={handleAddItem}>
+            <input
+              className="input input-name"
+              type="text"
+              placeholder="Item name (e.g., USB-C Charger, Matte Lipstick)"
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              required
+            />
+            <select
+              className="input"
+              value={newCategory}
+              onChange={(e) => setNewCategory(e.target.value)}
+            >
+              <option value="Electronics">Electronics</option>
+              <option value="Cosmetics">Cosmetics</option>
+            </select>
+            <input
+              className="input input-small"
+              type="number"
+              step="0.01"
+              min="0"
+              placeholder="Price ($)"
+              value={newPrice}
+              onChange={(e) => setNewPrice(e.target.value)}
+              required
+            />
+            <input
+              className="input input-small"
+              type="number"
+              min="0"
+              placeholder="Qty"
+              value={newQty}
+              onChange={(e) => setNewQty(e.target.value)}
+              required
+            />
+            <button type="submit" className="btn btn-primary">
+              + Add Item
+            </button>
+          </form>
+        )}
+
+        {/* Filter & Search Toolbar */}
+        <div className="toolbar">
+          <div className="filter-group">
+            {[
+              { key: 'All', stock: allInStock },
+              { key: 'Electronics', stock: electronicsInStock },
+              { key: 'Cosmetics', stock: cosmeticsInStock },
+            ].map(({ key, stock }) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setFilterCategory(key)}
+                className={`btn-filter ${
+                  filterCategory === key ? 'active' : ''
+                }`}
+              >
+                {key} ({stock})
+              </button>
+            ))}
+          </div>
+
+          <div className="toolbar-right">
+            <input
+              className="input input-search"
+              type="text"
+              placeholder="Search items..."
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+            />
           </div>
         </div>
+
+        {/* Inventory Table */}
+        <div className="table-wrapper">
+          <table className="inventory-table">
+            <thead>
+              <tr>
+                <th>Item Name</th>
+                <th>Category</th>
+                <th>Price</th>
+                <th>In Stock</th>
+                <th>Sold</th>
+                <th>Restocked</th>
+                <th>Cash Total</th>
+                <th className="actions-col">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredProducts.length === 0 ? (
+                <tr>
+                  <td colSpan="8" className="empty-row">
+                    {isAdmin
+                      ? 'No items yet. Use the form above to add electronics or cosmetics manually.'
+                      : 'No items in inventory yet. Ask an Admin to add items.'}
+                  </td>
+                </tr>
+              ) : (
+                filteredProducts.map((product) => {
+                  const pid = product.productId || String(product.id);
+                  const pNameKey = normalizeName(product.name);
+                  const invStats = getInventoryRecord(product);
+                  const stock = invStats.stock;
+                  const saleInfo = salesMap[pNameKey] || { sold: 0, cash: 0 };
+                  const displaySold = Math.max(
+                    invStats.soldCount,
+                    saleInfo.sold
+                  );
+                  const cat = getCategory(product);
+                  const canAdminEdit = isAdmin && adminEditMode;
+                  const isEditing = canAdminEdit && editingId === pid;
+                  const isConfirmingDelete =
+                    canAdminEdit && confirmDeleteId === pid;
+
+                  return (
+                    <tr key={pid}>
+                      <td>
+                        {isEditing ? (
+                          <input
+                            className="input input-inline"
+                            type="text"
+                            value={editName}
+                            onChange={(e) => setEditName(e.target.value)}
+                          />
+                        ) : (
+                          <span className="item-name">{product.name}</span>
+                        )}
+                      </td>
+
+                      <td>
+                        {isEditing ? (
+                          <select
+                            className="input input-inline"
+                            value={editCategory}
+                            onChange={(e) => setEditCategory(e.target.value)}
+                          >
+                            <option value="Electronics">Electronics</option>
+                            <option value="Cosmetics">Cosmetics</option>
+                          </select>
+                        ) : (
+                          <span
+                            className={`badge ${
+                              cat === 'Cosmetics'
+                                ? 'badge-cosmetics'
+                                : 'badge-electronics'
+                            }`}
+                          >
+                            {cat}
+                          </span>
+                        )}
+                      </td>
+
+                      <td>
+                        {isEditing ? (
+                          <input
+                            className="input input-inline input-price-inline"
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            value={editPrice}
+                            onChange={(e) => setEditPrice(e.target.value)}
+                          />
+                        ) : (
+                          `$${Number(product.price || 0).toFixed(2)}`
+                        )}
+                      </td>
+
+                      <td>
+                        <span
+                          className={`stock-count ${
+                            stock === 0
+                              ? 'stock-out'
+                              : stock <= 3
+                              ? 'stock-low'
+                              : 'stock-ok'
+                          }`}
+                        >
+                          {stock}
+                        </span>
+                      </td>
+
+                      <td>{displaySold}</td>
+                      <td>{invStats.restockedCount}</td>
+                      <td className="cash-cell">
+                        ${saleInfo.cash.toFixed(2)}
+                      </td>
+
+                      <td>
+                        <div
+                          className="row-actions"
+                          style={{ alignItems: 'center' }}
+                        >
+                          {isEditing ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-success"
+                                onClick={() => handleSaveEdit(product)}
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-secondary"
+                                onClick={cancelEditing}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : isConfirmingDelete ? (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                onClick={() => handleDeleteProduct(product)}
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-secondary"
+                                onClick={() => setConfirmDeleteId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-success"
+                                onClick={() => handleCashSale(product, 1)}
+                                disabled={stock <= 0}
+                              >
+                                - Sell (Cash)
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-info"
+                                onClick={() => handleRestock(product, 1)}
+                              >
+                                + Restock
+                              </button>
+                              <span
+                                className={`stock-count ${
+                                  stock === 0
+                                    ? 'stock-out'
+                                    : stock <= 3
+                                    ? 'stock-low'
+                                    : 'stock-ok'
+                                }`}
+                                style={{
+                                  padding: '4px 10px',
+                                  borderRadius: '999px',
+                                  backgroundColor: '#f3f4f6',
+                                  fontSize: '0.82rem',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                In Stock: {stock}
+                              </span>
+                              {canAdminEdit && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-secondary"
+                                    onClick={() => startEditing(product)}
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-danger-outline"
+                                    onClick={() => setConfirmDeleteId(pid)}
+                                  >
+                                    Remove
+                                  </button>
+                                </>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
-    );
-  }
-
-  return (
-    <div style={{ padding: '40px', fontFamily: 'system-ui, sans-serif', maxWidth: '600px', margin: '0 auto' }}>
-      
-      {notification && (
-        <div style={{ position: 'fixed', top: '20px', left: '50%', transform: 'translateX(-50%)', zIndex: 1000, padding: '15px 25px', borderRadius: '8px', boxShadow: '0 4px 6px rgba(0,0,0,0.1)', backgroundColor: notification.type === 'error' ? '#ef4444' : '#10b981', color: 'white', fontWeight: 'bold' }}>
-          {notification.text}
-        </div>
-      )}
-
-      <h1 style={{ color: '#111827' }}>Secure Checkout</h1>
-      <button onClick={() => setCurrentView('shop')} disabled={isProcessing} style={{ marginBottom: '24px', padding: '10px 16px', backgroundColor: 'transparent', border: '1px solid #d1d5db', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' }}>← Back to Shop</button>
-
-      <div style={{ backgroundColor: '#f9fafb', border: '1px solid #e5e7eb', padding: '24px', borderRadius: '12px', marginBottom: '24px' }}>
-        <h3 style={{ marginTop: 0, color: '#374151' }}>Order Summary ({cartItems.length} items)</h3>
-        <h2 style={{ color: '#059669', marginBottom: 0 }}>Total to Pay: ${cartTotal.toFixed(2)}</h2>
-      </div>
-
-      <form onSubmit={submitOrder} style={{ display: 'flex', flexDirection: 'column', gap: '20px', backgroundColor: 'white', padding: '30px', borderRadius: '12px', border: '1px solid #e5e7eb', boxShadow: '0 4px 6px -1px rgba(0,0,0,0.05)' }}>
-        <div>
-          <label style={{ fontWeight: 'bold', color: '#374151', display: 'block', marginBottom: '8px' }}>Full Name</label>
-          <input type="text" value={buyerName} onChange={(e) => setBuyerName(e.target.value)} disabled={isProcessing} required style={{ width: '100%', padding: '12px', borderRadius: '6px', border: '1px solid #d1d5db', boxSizing: 'border-box' }} />
-        </div>
-        <div>
-          <label style={{ fontWeight: 'bold', color: '#374151', display: 'block', marginBottom: '8px' }}>Credit Card <span style={{ fontWeight: 'normal', color: '#6b7280' }}>(Try 1111222233334444)</span></label>
-          <input type="text" value={cardNumber} onChange={(e) => setCardNumber(e.target.value.replace(/\D/g, ''))} maxLength="16" disabled={isProcessing} required style={{ width: '100%', padding: '12px', borderRadius: '6px', border: '1px solid #d1d5db', boxSizing: 'border-box' }} />
-        </div>
-        <button type="submit" disabled={isProcessing} style={{ padding: '16px', backgroundColor: isProcessing ? '#9ca3af' : '#111827', color: 'white', fontSize: '1.1rem', fontWeight: 'bold', border: 'none', borderRadius: '8px', cursor: isProcessing ? 'not-allowed' : 'pointer', marginTop: '10px' }}>
-          {isProcessing ? 'Processing Order securely...' : 'Pay Now'}
-        </button>
-      </form>
     </div>
   );
 }
