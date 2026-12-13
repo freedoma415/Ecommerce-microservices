@@ -21,12 +21,12 @@ export default function App() {
 
   // App State
   const [products, setProducts] = useState([]);
-  const [inventory, setInventory] = useState([]); 
+  const [inventory, setInventory] = useState([]);
   const [cartItems, setCartItems] = useState([]);
-  const [currentView, setCurrentView] = useState('login'); 
+  const [currentView, setCurrentView] = useState('login');
   
   // Checkout State
-  const [buyerName, setBuyerName] = useState('Fridom'); 
+  const [buyerName, setBuyerName] = useState('Fridom');
   const [cardNumber, setCardNumber] = useState('');
   
   // UI State
